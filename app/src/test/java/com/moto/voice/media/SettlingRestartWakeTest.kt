@@ -67,13 +67,60 @@ class SettlingRestartWakeTest {
     )
 
     /**
-     * The wake belongs to our own restart only. A clip the RIDER paused (v1.4.8, field log
-     * 1789697284287) never reaches it: [MediaOrchestrator.pausedPriorAction] sends that shape
-     * to GiveUpNeedsUnlock, and a plain launch there would resume the old clip he paused.
+     * This wake belongs to our own restart only. A clip the RIDER paused (v1.4.8, field log
+     * 1789697284287) never reaches it. Up to v1.4.14 that shape went straight to
+     * GiveUpNeedsUnlock, out of concern that a plain launch would resume the old clip.
+     *
+     * v1.4.15 gives it a wake of its own ([MediaOrchestrator.PausedPriorAction.WakePaused],
+     * see SelfInflictedStopTest). The logs showed that a plain launch to a stopped YouTube
+     * starts the queued clip, as in 1794999334044 above, and that giving up had landed 0 of 11.
+     * If it does resume the old clip, the rider hears that clip, not silence. The wake also
+     * counts as the launch's escalation, so no CLEAR_TASK follows it.
      */
-    @Test fun aRiderPausedClipNeverReachesTheWake() = assertTrue(
+    @Test fun aRiderPausedClipGetsItsOwnWakeNotTheRestartOne() = assertTrue(
         MediaOrchestrator.pausedPriorAction(
             firstFireRestarted = false, nowMs = wakeAt, refireAt = wakeAt - 3_500L, windowExhausted = false,
-        ) == MediaOrchestrator.PausedPriorAction.GiveUpNeedsUnlock,
+            alreadyWoken = false, haveLinkTarget = true,
+        ) == MediaOrchestrator.PausedPriorAction.WakePaused,
     )
+
+    // ─── v1.4.15 — field log 1797909160842 ───────────────────────────────────────
+
+    /**
+     * Entry 1797902855020: `nudge→sessionSeen(playing);nudge→refireSwitch(clearTask);…;
+     * nudge→restartSettling(stopped);nudge→wakeRestart(plain)@13082ms;…;
+     * nudge→launchBlocked(stillPrior)`, `mediaResolvedMs: 18672`. The old live show reported
+     * `playing` until about 13 s, a second CLEAR_TASK was fired on top of the first, and
+     * the late wake had 5.6 s left. Each assertion below closes one of those three gaps.
+     */
+    @Test fun aFirstDeliveryWithClearTaskHasSpentTheEscalation() {
+        assertTrue(MediaOrchestrator.escalationSpentAtFire(firstFireRestarted = true))
+        assertFalse(MediaOrchestrator.escalationSpentAtFire(firstFireRestarted = false))
+    }
+
+    @Test fun aRestartedFirstDeliveryIsJudgedOnTheColdWindow() {
+        val prior = "ถ่ายทอดสด เรื่องเล่าเช้านี้ วันที่ 22 ธันวาคม 2569"
+        assertTrue(
+            MediaOrchestrator.firstWindowMsFor(prior, firstFireRestarted = true) ==
+                MediaOrchestrator.pollWindowMsFor(null),
+        )
+        assertTrue(
+            "a plain warm delivery keeps the warm window",
+            MediaOrchestrator.firstWindowMsFor(prior, firstFireRestarted = false) ==
+                MediaOrchestrator.pollWindowMsFor(prior),
+        )
+    }
+
+    @Test fun aLateWakeKeepsTheRoomTheWorkingOnesHad() {
+        val windowEnd = 15_800L
+        val lateWake = 13_000L
+        assertTrue(
+            MediaOrchestrator.windowAfterWake(windowEnd, lateWake) ==
+                lateWake + MediaOrchestrator.WAKE_VERIFY_MS,
+        )
+        assertTrue(
+            "an early wake never shortens the window",
+            MediaOrchestrator.windowAfterWake(windowEnd, 1_000L) == windowEnd,
+        )
+    }
 }

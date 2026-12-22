@@ -23,6 +23,14 @@ package com.moto.voice.media
  * after which a media app normally releases its session. [MediaOrchestrator.closeApps] does
  * that and then checks whether the session is really gone, so the spoken line and the debug
  * log both say what actually happened — never "closed" for an app that is still holding on.
+ *
+ * v1.4.15 — field log 1797909160842 disproved the "normally releases its session" part. Five
+ * app closes across four commands (YouTube 3, Spotify 2) all ended
+ * `closeApp→sessionStill(<state>)(notifLeft=0)`: the notification was dismissed every time
+ * and the session stayed listed every time. So the command stops both apps and says it could
+ * not close them, which is true. A cold start still needs the rider's thumb (swipe the app
+ * away, or Force stop). The locked opens that depended on it are handled in
+ * [MediaOrchestrator.pausedPriorAction] instead.
  */
 object CloseApps {
 
