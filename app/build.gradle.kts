@@ -11,8 +11,8 @@ android {
         applicationId = "com.moto.voice"
         minSdk = 26
         targetSdk = 34
-        versionCode = 64
-        versionName = "1.4.15"
+        versionCode = 65
+        versionName = "1.4.16"
     }
 
     signingConfigs {

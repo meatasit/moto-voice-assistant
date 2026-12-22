@@ -31,6 +31,11 @@ data class DebugEntry(
      * `webhookTimeMs` can't be attributed (cold local model vs. cloud hiccup vs. n8n itself).
      */
     var llmProvider: String? = null,
+    /**
+     * v1.4.16 — how many earlier exchanges went along with this command as `history`
+     * (see [com.moto.voice.data.ConversationMemory]). 0 = a fresh conversation.
+     */
+    var conversationTurns: Int = 0,
     var scoTimeMs: Long = 0,
     var sttTimeMs: Long = 0,
     var webhookTimeMs: Long = 0,

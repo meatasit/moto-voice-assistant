@@ -39,6 +39,14 @@ class MusicSourceRuleTest {
         assertTrue(MusicSourceRule.mustUseYoutube(" Spotify_Play ", "เปิดเพลง"))
     }
 
+    /**
+     * v1.4.16 — with conversation history, Claude may carry "spotify" over from an earlier
+     * sentence. The rule judges only the sentence the rider just said, so YouTube still wins.
+     */
+    @Test fun aSentenceWithoutSpotifyStillForcesYoutubeAfterASpotifyTurn() {
+        assertTrue(MusicSourceRule.mustUseYoutube("spotify_play", "เอาเพลงอื่นของเขา"))
+    }
+
     @Test fun retrySentenceNamesYoutube() {
         assertEquals("เปิดเพลงสากล จาก YouTube", MusicSourceRule.youtubeRetryText(" เปิดเพลงสากล "))
     }
