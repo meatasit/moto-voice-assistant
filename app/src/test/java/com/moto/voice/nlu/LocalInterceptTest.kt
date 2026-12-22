@@ -66,4 +66,11 @@ class LocalInterceptTest {
 
     @Test fun callBackWithSuffix() =
         assertSame(LocalIntercept.Intercept.CallBackLast, LocalIntercept.match("โทรกลับหน่อย"))
+
+    // v1.4.15 — field log 1797909160842: both were caught as Seek and never reached the webhook.
+    @Test fun showNameEndingInKrobGoesToWebhook() =
+        assertSame(LocalIntercept.Intercept.None, LocalIntercept.match("เปิด YouTube กรรมกรข่าวคุยนอกกรอบ"))
+
+    @Test fun riderTalkWithRotYuGoesToWebhook() =
+        assertSame(LocalIntercept.Intercept.None, LocalIntercept.match("ขี่รถอยู่จะไปปลดล็อคจอได้ยังไงนิดหน่อยดิ"))
 }

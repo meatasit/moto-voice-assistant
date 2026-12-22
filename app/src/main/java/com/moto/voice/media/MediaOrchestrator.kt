@@ -11,6 +11,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import com.moto.voice.actions.MediaStopper
+import com.moto.voice.bt.MotoMediaNotificationListener
 import com.moto.voice.data.NetworkState
 import com.moto.voice.debug.DebugEntry
 import com.moto.voice.debug.FinishReason
@@ -122,6 +123,48 @@ object MediaOrchestrator {
      * and still leaves the window room to extend.
      */
     private const val REFIRE_NO_SESSION_MS = 6_000L
+
+    /**
+     * v1.4.13 — how long our own CLEAR_TASK restart may sit `stopped` on the old title
+     * before the nudge sends it one plain launch (no CLEAR_TASK) to wake it.
+     *
+     * Field log 1795045364488, entries 1794999172458 and 1794999294967: a warm switch from a
+     * PLAYING target behind the secure keyguard, `sessionSeen(stopped)` →
+     * `restartSettling(stopped)` → `launchBlocked(stillPrior)` after the full 15 s. Each was
+     * followed 40 s later by a plain launch from the rider's next command, and each time the
+     * clip the stuck restart had loaded started at once — in the second pair even though that
+     * next command asked for a DIFFERENT clip (`launchBlocked(wrongVideo)`, actual title = the
+     * previous command's). Field log 1794208929620 (1794188420595 → 1794188497352) is a third
+     * instance. So the restart is not lost; it is waiting for one more launch.
+     *
+     * Same reasoning as [REFIRE_NO_SESSION_MS] for the value: past the 800 ms–3 s in which a
+     * restart lands on its own (entries 1794999406302 / 1794999579885 in the same log did),
+     * and early enough to leave the woken clip a warm window's worth of time to be verified.
+     */
+    private const val WAKE_SETTLING_RESTART_MS = 6_000L
+
+    /**
+     * v1.4.15 — the least time a plain wake launch gets to show the new clip before the poll
+     * may declare the launch blocked.
+     *
+     * In field log 1797900533372 the three wakes that worked (1796953662557, 1797469741574,
+     * and 1796952102322, which loaded but did not play) fired at ~6.9 s, when the cold window
+     * still had about 8 s left, and the two that confirmed did so 1.5–2.0 s after the wake.
+     * In field log 1797909160842, entry 1797902855020, the wake fired at 13.1 s because the
+     * old live show took that long to stop, and the window closed 5.6 s later with nothing. A
+     * wake that fires late now keeps the same 8 s that the successful ones had.
+     */
+    internal const val WAKE_VERIFY_MS = 8_000L
+    /**
+     * v1.4.14 — "ปิดแอป" timing. The media notification of a PLAYING app belongs to a
+     * foreground service and cannot be dismissed; after pause/stop the app normally drops it
+     * to a dismissable one within a few hundred ms. So: dismiss twice, [CLOSE_DISMISS_SPACING_MS]
+     * apart, then give the app [CLOSE_VERIFY_MS] to release its session before we look.
+     * About 2.5 s in all, inside the interaction, before the line is spoken.
+     */
+    private const val CLOSE_DISMISS_ATTEMPTS = 2
+    private const val CLOSE_DISMISS_SPACING_MS = 600L
+    private const val CLOSE_VERIFY_MS = 1_200L
     private const val NUDGE_SETTLE_MS = 2_000L
     private const val NUDGE_MAX_ATTEMPTS = 3
     private const val NUDGE_RETRY_SPACING_MS = 1_500L
@@ -135,6 +178,46 @@ object MediaOrchestrator {
      */
     internal fun pollWindowMsFor(priorTitle: String?): Long =
         if (priorTitle == null) POLL_WINDOW_COLD_MS else POLL_WINDOW_MS
+
+    /**
+     * v1.4.15 — the window a launch starts with. A first delivery that carried CLEAR_TASK
+     * ([firstFireNeedsRestart]) tore the running task down, so it is judged as the cold start
+     * it is (v1.3.37) from the first tick.
+     *
+     * Before this, it started on the warm 9 s and was only extended once a tick saw the old
+     * session `stopped` ([PausedPriorAction.SettleRestart]). Field log 1797909160842, entry
+     * 1797902855020: the old session was a LIVE show and kept reporting `playing` on its old
+     * title for about 13 s after our restart. Every ordinary clip in the earlier logs had
+     * stopped within 2.5 s.
+     */
+    internal fun firstWindowMsFor(priorTitle: String?, firstFireRestarted: Boolean): Long =
+        if (firstFireRestarted) POLL_WINDOW_COLD_MS else pollWindowMsFor(priorTitle)
+
+    /**
+     * v1.4.15 — has this launch already used its one CLEAR_TASK escalation (v1.4.5) at fire time?
+     *
+     * Yes when the first delivery carried CLEAR_TASK. v1.4.6 left the stillPrior re-fire armed
+     * anyway, "so a switch that somehow still misses gets its one re-fire". Across every log
+     * since v1.4.11 (28 locked switches from a playing YouTube), that second CLEAR_TASK ran
+     * exactly once: field log 1797909160842, entry 1797902855020. It went
+     * `sessionSeen(playing)` → `refireSwitch(clearTask)` → `restartSettling(stopped)` →
+     * `launchBlocked(stillPrior)`. The rider was left with silence and a YouTube session stuck
+     * `stopped` on the old show, and the five opens after it all failed on that stuck session.
+     * The switches that landed never needed a second restart.
+     *
+     * The same flag gates the noSession re-fire ([shouldRefireNoSession]), so that one is
+     * also off for these launches. Behind the secure keyguard it was already off (v1.4.7).
+     * Unlocked, a launch that tore the task down and then lost the session gets no second
+     * teardown, and v1.4.5's one-escalation rule says it should not.
+     */
+    internal fun escalationSpentAtFire(firstFireRestarted: Boolean): Boolean = firstFireRestarted
+
+    /**
+     * v1.4.15 — the window end after a plain wake launch: never less than [WAKE_VERIFY_MS]
+     * from the wake, never shorter than it already was.
+     */
+    internal fun windowAfterWake(pollWindowEndAt: Long, nowMs: Long): Long =
+        maxOf(pollWindowEndAt, nowMs + WAKE_VERIFY_MS)
 
     /**
      * v1.4.11 — is this the one launch shape the deep link provably cannot do? Pure so a JVM
@@ -207,6 +290,36 @@ object MediaOrchestrator {
         val crumb = trampolineCrumb ?: return
         entry.fsiTrampolineRan = crumb.ran
         entry.fsiTrampolineLaunchOk = if (crumb.ran) crumb.launchOk else false
+    }
+
+    /** v1.4.13 — uptime at which the nudge in flight was scheduled; see [stampResolved]. */
+    @Volatile private var nudgeFiredAt: Long = 0L
+
+    /**
+     * v1.4.13 — how long the launch took to resolve, either way. The op log has an order but
+     * no clock, so field log 1795045364488 could not say whether the restart that landed
+     * (entry 1794999406302) took 3 s or 14 s — the one number the wake timing depends on.
+     */
+    private fun stampResolved(appCtx: Context, entry: DebugEntry) {
+        if (nudgeFiredAt > 0L) entry.mediaResolvedMs = SystemClock.uptimeMillis() - nudgeFiredAt
+        stampTvHint(appCtx, entry)
+    }
+
+    /**
+     * v1.4.14 — see [DebugEntry.mediaTvHint]. Read only: the YouTube session's playback type
+     * (a cast/TV session reports PLAYBACK_TYPE_REMOTE) and what YouTube has in the shade.
+     */
+    private fun stampTvHint(appCtx: Context, entry: DebugEntry) {
+        entry.mediaTvHint = runCatching {
+            val ctrl = MediaSessions.controllerFor(appCtx, MediaSessions.YOUTUBE_PKG)
+            val session = when (ctrl?.playbackInfo?.playbackType) {
+                null -> "none"
+                android.media.session.MediaController.PlaybackInfo.PLAYBACK_TYPE_REMOTE -> "remote"
+                else -> "local"
+            }
+            val notifs = MotoMediaNotificationListener.describeForDebug(MediaSessions.YOUTUBE_PKG)
+            "session=$session;notifs=$notifs"
+        }.getOrNull()
     }
 
     /**
@@ -516,6 +629,70 @@ object MediaOrchestrator {
         }
         logOp(entry, "pauseAll→noop", null)
         Result.NoTarget
+    }
+
+    /**
+     * v1.4.14 — "ปิดแอป": stop each target, dismiss its media notification, then check that
+     * its session is really gone. See [CloseApps] for why, and for what this can and cannot do
+     * (no force-stop exists for another app on Android 14+).
+     *
+     * Rule #1: only targeted controllers and the target's own notifications; no media key,
+     * and nothing at all without notification access (the caller's stop sequence has already
+     * done the permission-less pause). Rule #3: every step and the final state per package go
+     * to the op log, e.g. `closeApp:stop(paused)[pkg];closeApp→dismiss#1(found=1)[pkg];
+     * closeApp→sessionGone(notifLeft=0)[pkg]`.
+     */
+    suspend fun closeApps(
+        context: Context, targetPkgs: List<String>, entry: DebugEntry,
+    ): CloseApps.Report = mutex.withLock {
+        cancelPendingNudge()
+        val appCtx = context.applicationContext
+        if (!MediaSessions.hasPermission(appCtx)) {
+            logOp(entry, "closeApps→noPermission", targetPkgs.joinToString(","))
+            return@withLock CloseApps.Report(emptyMap(), hasPermission = false)
+        }
+
+        val hadSession = mutableMapOf<String, Boolean>()
+        for (pkg in targetPkgs) {
+            val ctrl = MediaSessions.controllerFor(appCtx, pkg)
+            hadSession[pkg] = ctrl != null
+            if (ctrl == null) continue
+            entry.mediaCtrlUsed = true
+            logOp(entry, "closeApp:stop(${MediaSessions.stateName(ctrl.playbackState?.state)})", pkg)
+            // pause() first: it is what makes a playing app leave the foreground-service state
+            // its notification is pinned by. stop() is the "done with it" signal on top.
+            runCatching { ctrl.transportControls.pause() }
+                .onFailure { Log.w(TAG, "closeApps: pause() failed for $pkg", it) }
+            runCatching { ctrl.transportControls.stop() }
+                .onFailure { Log.w(TAG, "closeApps: stop() failed for $pkg", it) }
+        }
+
+        val running = targetPkgs.filter { hadSession[it] == true }
+        if (running.isNotEmpty()) {
+            for (attempt in 1..CLOSE_DISMISS_ATTEMPTS) {
+                delay(CLOSE_DISMISS_SPACING_MS)
+                for (pkg in running) {
+                    val found = MotoMediaNotificationListener.dismissMediaNotifications(appCtx, pkg)
+                    logOp(entry, "closeApp→dismiss#$attempt(${found?.let { "found=$it" } ?: "listenerUnbound"})", pkg)
+                }
+            }
+            delay(CLOSE_VERIFY_MS)
+        }
+
+        val outcomes = LinkedHashMap<String, CloseApps.Outcome>()
+        for (pkg in targetPkgs) {
+            val after = MediaSessions.controllerFor(appCtx, pkg)
+            val outcome = CloseApps.outcome(hadSession[pkg] == true, after != null)
+            outcomes[pkg] = outcome
+            val left = MotoMediaNotificationListener.mediaNotificationCount(pkg)?.toString() ?: "?"
+            val stateAfter = after?.let { MediaSessions.stateName(it.playbackState?.state) }
+            logOp(entry, "${CloseApps.opName(outcome, stateAfter)}(notifLeft=$left)", pkg)
+        }
+        entry.mediaTargetPkg = targetPkgs.joinToString(",")
+        entry.playbackState = outcomes.entries.joinToString(",") {
+            "${it.key.substringAfterLast('.')}=${it.value.name}"
+        }
+        CloseApps.Report(outcomes, hasPermission = true)
     }
 
     /**
@@ -846,7 +1023,10 @@ object MediaOrchestrator {
         // var: a CLEAR_TASK re-fire restarts YouTube from scratch and gets the window
         // extended below — v1.3.36 shipped the escalation but kept judging it on the warm
         // clock, so it was declared failed while it was still working.
-        var pollWindowEndAt = pollStartAt + pollWindowMsFor(priorTitle)
+        // v1.4.15 — a first delivery that already carried CLEAR_TASK is a cold start from the
+        // first tick (v1.3.37), not only once the poll happens to see it `stopped`; see
+        // [firstWindowMsFor].
+        var pollWindowEndAt = pollStartAt + firstWindowMsFor(priorTitle, firstFireRestarted)
         val refireAt = pollStartAt + REFIRE_STILL_PRIOR_MS
         val refireNoSessionAt = pollStartAt + REFIRE_NO_SESSION_MS
         var playAttempts = 0
@@ -854,7 +1034,9 @@ object MediaOrchestrator {
         // v1.4.5 — ONE escalation per launch, shared by both branches that can ask for it
         // (stillPrior and noSession). Two CLEAR_TASK restarts racing each other would be a
         // re-fire war, which is the failure mode v1.3.36 already paid for once.
-        var refired = false
+        // v1.4.15 — and a first delivery WITH CLEAR_TASK (v1.4.6) is that one escalation; see
+        // [escalationSpentAtFire].
+        var refired = escalationSpentAtFire(firstFireRestarted)
         /**
          * v1.4.11 — a headless start still owes us the deep link if it produced nothing. True
          * only on a browser launch, consumed once. See the poll body.
@@ -863,6 +1045,14 @@ object MediaOrchestrator {
         // v1.4.10 — set once when a paused/stopped prior session turns out to be our own
         // CLEAR_TASK first delivery settling (see pausedPriorAction); extends the window once.
         var restartSettling = false
+        // v1.4.13 — one plain launch to wake a restart that is stuck `stopped`; see
+        // [WAKE_SETTLING_RESTART_MS]. Separate from `refired`: this one never tears anything down.
+        var restartWoken = false
+        val wakeRestartAt = pollStartAt + WAKE_SETTLING_RESTART_MS
+        // v1.4.15 — the same kind of plain wake, for a prior the RIDER left paused/stopped; see
+        // [pausedPriorAction]. Its own flag so each rule's "once" stays readable on its own.
+        var pausedWoken = false
+        nudgeFiredAt = SystemClock.uptimeMillis()
         // v1.4.2 — did the target EVER show a session during this window? Field log
         // 1789518388540 (entry 1789518322022): the poll saw YouTube PLAYING the right video
         // mid-window (mediaActualTitle / playbackState were stamped), then the session was
@@ -1017,9 +1207,9 @@ object MediaOrchestrator {
                 // first delivery, so this is precisely the paused case and nothing wider.
                 //
                 // If the first delivery did not restart either (the gate said no at fire
-                // time), a plain intent to a paused task is a known no-op and there is
-                // nothing left to wait for: give the honest answer at refireAt, ~6 s earlier
-                // than the window end, rather than sit silent hoping.
+                // time), v1.4.8 treated the plain intent as a known no-op and gave the honest
+                // answer at refireAt. v1.4.15 found it queued rather than lost, and sends it
+                // once more first; see [pausedPriorAction].
                 val targetPlaying = isActivelyPlaying(state)
                 val behindSecure = isScreenLocked(appCtx) == true && entry.keyguardSecure == true
                 if (!clearTaskCanLand(targetPlaying, behindSecure)) {
@@ -1042,6 +1232,8 @@ object MediaOrchestrator {
                         nowMs = SystemClock.uptimeMillis(),
                         refireAt = refireAt,
                         windowExhausted = windowExhausted,
+                        alreadyWoken = pausedWoken,
+                        haveLinkTarget = videoId != null || query != null,
                     )) {
                         PausedPriorAction.SettleRestart -> {
                             if (!restartSettling) {
@@ -1050,10 +1242,55 @@ object MediaOrchestrator {
                                 Log.w(TAG, "nudge: $targetPkg ${MediaSessions.stateName(state)} after our CLEAR_TASK first delivery — cold-start window")
                                 pollWindowEndAt = maxOf(pollWindowEndAt, pollStartAt + POLL_WINDOW_COLD_MS)
                             }
+                            // v1.4.13 — still stopped on the old title this far in: the
+                            // restart has the clip loaded and is waiting for one more launch
+                            // (field log 1795045364488, see [WAKE_SETTLING_RESTART_MS]). Send
+                            // the SAME link once, plain — no CLEAR_TASK, so nothing is torn
+                            // down and a restart that was about to land is only brought
+                            // forward. The title check below still judges the result.
+                            if (shouldWakeSettlingRestart(
+                                    alreadyWoken = restartWoken,
+                                    nowMs = SystemClock.uptimeMillis(),
+                                    wakeAt = wakeRestartAt,
+                                    haveLinkTarget = videoId != null || query != null,
+                                )
+                            ) {
+                                restartWoken = true
+                                logOp(
+                                    entry,
+                                    "nudge→wakeRestart(plain)@${SystemClock.uptimeMillis() - nudgeFiredAt}ms",
+                                    targetPkg,
+                                )
+                                Log.w(TAG, "nudge: $targetPkg still ${MediaSessions.stateName(state)} after our restart — one plain launch to wake it")
+                                fireYoutubeIntent(appCtx, videoId, query, entry)
+                                // v1.4.15 — a late wake keeps the room the working ones had.
+                                pollWindowEndAt = windowAfterWake(pollWindowEndAt, SystemClock.uptimeMillis())
+                            }
                             if (SystemClock.uptimeMillis() >= pollWindowEndAt) {
                                 declareLaunchBlocked(appCtx, targetPkg, entry, reason = "stillPrior")
                                 return@Runnable
                             }
+                            handler.postDelayed(poll, POLL_INTERVAL_MS)
+                            return@Runnable
+                        }
+                        PausedPriorAction.WakePaused -> {
+                            // v1.4.15 — the rider's own paused/stopped prior: send the SAME link
+                            // once more, plain, instead of giving up at refireAt. See
+                            // [pausedPriorAction] for the log lines. A plain launch tears nothing
+                            // down, so v1.4.8's reason for never restarting this shape still holds.
+                            // It counts as this launch's one escalation: if it resumes the old
+                            // clip instead, the rider hears that clip and the "say it again" line,
+                            // never a CLEAR_TASK on top of it.
+                            pausedWoken = true
+                            refired = true
+                            logOp(
+                                entry,
+                                "nudge→wakePaused(plain)@${SystemClock.uptimeMillis() - nudgeFiredAt}ms",
+                                targetPkg,
+                            )
+                            Log.w(TAG, "nudge: $targetPkg ${MediaSessions.stateName(state)} on the old title — one plain launch to wake it")
+                            fireYoutubeIntent(appCtx, videoId, query, entry)
+                            pollWindowEndAt = windowAfterWake(pollWindowEndAt, SystemClock.uptimeMillis())
                             handler.postDelayed(poll, POLL_INTERVAL_MS)
                             return@Runnable
                         }
@@ -1101,6 +1338,7 @@ object MediaOrchestrator {
                 when (decision) {
                     PlayingDecision.Confirm -> {
                         stampTrampoline(entry)
+                        stampResolved(appCtx, entry)
                         logOp(entry, "nudge→confirmed", targetPkg)
                         Log.d(TAG, "nudge: $targetPkg playing, verdict=$verdict title=\"$currentTitle\" — confirmed")
                         if (speakPlayConfirmed && audioIsSettled(appCtx)) {
@@ -1142,6 +1380,7 @@ object MediaOrchestrator {
                     handler.postDelayed(poll, POLL_INTERVAL_MS)
                 }
                 NudgeDecider.Action.GiveUp -> {
+                    stampResolved(appCtx, entry)
                     logOp(entry, "nudge→giveUp", targetPkg)
                     Log.w(TAG, "nudge: still not playing after ${POLL_WINDOW_MS}ms and $playAttempts play attempts on $targetPkg")
                     speakOutOfPipeline(appCtx, ErrorSpeech.MEDIA_OPENED_NOT_PLAYING)
@@ -1183,6 +1422,7 @@ object MediaOrchestrator {
         appCtx: Context, targetPkg: String, entry: DebugEntry, reason: String,
     ) {
         stampTrampoline(entry)
+        stampResolved(appCtx, entry)
         val available = MediaSessions.activePackagesForDebug(appCtx)
         entry.mediaCtrlPkgMiss = if (available.isEmpty()) "none" else available.joinToString(",")
         entry.launchBlocked = true
@@ -1328,7 +1568,7 @@ object MediaOrchestrator {
         targetPlaying || !behindSecureKeyguard
 
     /** v1.4.10 — what to do when the prior session is paused/stopped behind a secure keyguard. */
-    internal enum class PausedPriorAction { SettleRestart, GiveUpNeedsUnlock, KeepPolling }
+    internal enum class PausedPriorAction { SettleRestart, WakePaused, GiveUpNeedsUnlock, KeepPolling }
 
     /**
      * v1.4.10 — the STILL_PRIOR branch has found the target paused or stopped behind a secure
@@ -1346,8 +1586,25 @@ object MediaOrchestrator {
      *    declares plain `stillPrior` (SWITCH_NOT_LANDED — "say it again", which worked).
      *  * **The rider stopped it.** [firstFireRestarted] is false because the gate already said
      *    no at fire time (prior state paused/stopped + secure keyguard — v1.4.8, field log
-     *    1789697284287). A plain intent to that task is a known no-op, so give the honest
-     *    paused-clip answer at [refireAt] rather than sit silent: [GiveUpNeedsUnlock].
+     *    1789697284287), so the first delivery was plain.
+     *
+     *    v1.4.8 called that plain delivery "a known no-op" and gave the paused-clip answer at
+     *    [refireAt]. That answer was given every time and nothing ever landed: 0 of 11 opens
+     *    across field logs 1797900533372 (6) and 1797909160842 (5), each `switchNeedsUnlock`
+     *    about 3.3 s in. But the delivery is NOT a no-op. It is queued, the same way v1.4.13
+     *    found our own restart waiting for one more launch:
+     *     - 1797900533372, entry 1796952589629 asked for "Best English Songs 2023…" with
+     *       YouTube `stopped` and gave up. The rider's next open, 1796952740928, asked for a
+     *       different clip, and the clip YouTube started was "Best English Songs 2023…"
+     *       (`launchBlocked(wrongVideo)`).
+     *     - The same log, entry 1797471766628 asked for "Happy Relaxing Music - Jazz For Kids"
+     *       with YouTube `paused` and gave up. By 1797507805311 that clip was YouTube's
+     *       session title.
+     *
+     *    v1.4.15: at [refireAt], send the SAME link once more, plain ([WakePaused]), and give
+     *    it [WAKE_VERIFY_MS]. Only after that, at the window end, comes the paused-clip line
+     *    ([GiveUpNeedsUnlock]). Nothing is torn down, so v1.4.8's reason for never restarting
+     *    this shape is untouched. With no link to re-send, the old early answer stays.
      *
      * Pure so a JVM test can lock both shapes against their log lines.
      */
@@ -1356,11 +1613,33 @@ object MediaOrchestrator {
         nowMs: Long,
         refireAt: Long,
         windowExhausted: Boolean,
+        alreadyWoken: Boolean,
+        haveLinkTarget: Boolean,
     ): PausedPriorAction = when {
         firstFireRestarted -> PausedPriorAction.SettleRestart
-        nowMs >= refireAt || windowExhausted -> PausedPriorAction.GiveUpNeedsUnlock
-        else -> PausedPriorAction.KeepPolling
+        windowExhausted -> PausedPriorAction.GiveUpNeedsUnlock
+        nowMs < refireAt -> PausedPriorAction.KeepPolling
+        alreadyWoken -> PausedPriorAction.KeepPolling
+        haveLinkTarget -> PausedPriorAction.WakePaused
+        else -> PausedPriorAction.GiveUpNeedsUnlock
     }
+
+    /**
+     * v1.4.13 — should this tick send the one plain launch that wakes our own stuck restart?
+     * Only ever asked from the [PausedPriorAction.SettleRestart] branch, i.e. the target was
+     * PLAYING when we fired, the first delivery carried CLEAR_TASK, and the session is still
+     * paused/stopped on the old title behind the secure keyguard. A clip the rider paused
+     * never gets here ([pausedPriorAction] answers GiveUpNeedsUnlock for it).
+     *
+     * Pure so a JVM test can pin it to the log lines; whether the wake lands is the
+     * Acceptance Suite's to confirm.
+     */
+    internal fun shouldWakeSettlingRestart(
+        alreadyWoken: Boolean,
+        nowMs: Long,
+        wakeAt: Long,
+        haveLinkTarget: Boolean,
+    ): Boolean = !alreadyWoken && haveLinkTarget && nowMs >= wakeAt
 
     /** PLAYING or BUFFERING — the states in which a target's player is demonstrably alive. */
     internal fun isActivelyPlaying(state: Int?): Boolean =

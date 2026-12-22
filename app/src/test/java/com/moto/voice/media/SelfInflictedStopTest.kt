@@ -33,6 +33,7 @@ class SelfInflictedStopTest {
         MediaOrchestrator.PausedPriorAction.SettleRestart,
         MediaOrchestrator.pausedPriorAction(
             firstFireRestarted = true, nowMs = refireAt - 5_000L, refireAt = refireAt, windowExhausted = false,
+            alreadyWoken = false, haveLinkTarget = true,
         ),
     )
 
@@ -41,6 +42,7 @@ class SelfInflictedStopTest {
         MediaOrchestrator.PausedPriorAction.SettleRestart,
         MediaOrchestrator.pausedPriorAction(
             firstFireRestarted = true, nowMs = refireAt + 1_000L, refireAt = refireAt, windowExhausted = false,
+            alreadyWoken = false, haveLinkTarget = true,
         ),
     )
 
@@ -49,23 +51,52 @@ class SelfInflictedStopTest {
         MediaOrchestrator.PausedPriorAction.SettleRestart,
         MediaOrchestrator.pausedPriorAction(
             firstFireRestarted = true, nowMs = refireAt + 7_000L, refireAt = refireAt, windowExhausted = true,
+            alreadyWoken = false, haveLinkTarget = true,
         ),
     )
 
-    // ─── the rider's pause (v1.4.8, unchanged) ───────────────────────────────
+    // ─── the rider's pause (v1.4.8; v1.4.15 sends one plain wake first) ────────
 
     @Test fun riderPausedWaitsUntilRefireAt() = assertEquals(
         MediaOrchestrator.PausedPriorAction.KeepPolling,
         MediaOrchestrator.pausedPriorAction(
             firstFireRestarted = false, nowMs = refireAt - 1L, refireAt = refireAt, windowExhausted = false,
+            alreadyWoken = false, haveLinkTarget = true,
         ),
     )
 
-    @Test fun riderPausedGivesHonestAnswerAtRefireAt() = assertEquals(
-        "field log 1789697284287 — a plain intent to a paused task is a known no-op; say so early",
+    @Test fun riderPausedGetsOnePlainWakeAtRefireAt() = assertEquals(
+        "field log 1797900533372: 1796952589629's clip started on the NEXT plain launch — queued, not lost",
+        MediaOrchestrator.PausedPriorAction.WakePaused,
+        MediaOrchestrator.pausedPriorAction(
+            firstFireRestarted = false, nowMs = refireAt, refireAt = refireAt, windowExhausted = false,
+            alreadyWoken = false, haveLinkTarget = true,
+        ),
+    )
+
+    @Test fun riderPausedWaitsOutTheWakeInsteadOfGivingUp() = assertEquals(
+        "0 of 11 landed when this tick spoke the paused-clip line at ~3.3 s",
+        MediaOrchestrator.PausedPriorAction.KeepPolling,
+        MediaOrchestrator.pausedPriorAction(
+            firstFireRestarted = false, nowMs = refireAt + 3_000L, refireAt = refireAt, windowExhausted = false,
+            alreadyWoken = true, haveLinkTarget = true,
+        ),
+    )
+
+    @Test fun riderPausedGivesUpAfterTheWakeAtWindowEnd() = assertEquals(
+        MediaOrchestrator.PausedPriorAction.GiveUpNeedsUnlock,
+        MediaOrchestrator.pausedPriorAction(
+            firstFireRestarted = false, nowMs = refireAt + 8_000L, refireAt = refireAt, windowExhausted = true,
+            alreadyWoken = true, haveLinkTarget = true,
+        ),
+    )
+
+    @Test fun riderPausedWithNothingToResendStillAnswersEarly() = assertEquals(
+        "no video id and no query: the v1.4.8 early answer at refireAt is all that is left",
         MediaOrchestrator.PausedPriorAction.GiveUpNeedsUnlock,
         MediaOrchestrator.pausedPriorAction(
             firstFireRestarted = false, nowMs = refireAt, refireAt = refireAt, windowExhausted = false,
+            alreadyWoken = false, haveLinkTarget = false,
         ),
     )
 
@@ -73,6 +104,7 @@ class SelfInflictedStopTest {
         MediaOrchestrator.PausedPriorAction.GiveUpNeedsUnlock,
         MediaOrchestrator.pausedPriorAction(
             firstFireRestarted = false, nowMs = refireAt - 1L, refireAt = refireAt, windowExhausted = true,
+            alreadyWoken = false, haveLinkTarget = true,
         ),
     )
 

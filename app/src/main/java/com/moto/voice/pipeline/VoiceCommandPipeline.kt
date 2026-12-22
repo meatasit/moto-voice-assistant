@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -23,6 +24,7 @@ import com.moto.voice.contacts.MatchResult
 import com.moto.voice.data.AppHistory
 import com.moto.voice.data.AppMemory
 import com.moto.voice.data.AppSettings
+import com.moto.voice.data.ConversationMemory
 import com.moto.voice.data.HistoryAction
 import com.moto.voice.data.HistoryEntry
 import com.moto.voice.data.OfflineNotifier
@@ -36,6 +38,8 @@ import com.moto.voice.debug.FinishReason
 import com.moto.voice.debug.sttErrorStamp
 import com.moto.voice.debug.ScoState
 import com.moto.voice.nlu.ErrorSpeech
+import com.moto.voice.nlu.MusicSourceRule
+import com.moto.voice.media.CloseApps
 import com.moto.voice.media.FmPlaybackState
 import com.moto.voice.media.FmPlayerService
 import com.moto.voice.media.MediaOrchestrator
@@ -60,7 +64,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
@@ -137,8 +140,8 @@ private val FAVORITE_SLOT_WORDS = listOf("หนึ่ง", "สอง", "สา
  * miss the field-report pattern where the S24 loops errors 7/8 back-to-back.
  */
 private const val STT_RECREATE_THRESHOLD = 2
-/** Spec v1.3.8 A3 — hard per-interaction ceiling. Longer than the SCO + STT + webhook + action budgets combined. */
-private const val INTERACTION_WATCHDOG_MS = 45_000L
+// Spec v1.3.8 A3 — the per-interaction watchdog ceiling lives in [InteractionDeadline]
+// (v1.4.16: speaking a reply and opening the follow-up window move it out).
 /**
  * Spec v1.3.8 B2 — how long the follow-up window listens for a follow-up command.
  * Short — the rider is on a bike.
@@ -197,6 +200,8 @@ class VoiceCommandPipeline(
     private var recognizer: SpeechRecognizer? = null
     /** The debug entry currently owned by [runPipeline] — retained for [markBargeIn]. */
     private var currentEntry: DebugEntry? = null
+    /** v1.4.16 — the running interaction's watchdog deadline; see [InteractionDeadline]. */
+    private var interactionDeadline: InteractionDeadline? = null
 
     /**
      * Spec v1.3.8 A2 — count of consecutive non-NO_MATCH / non-TIMEOUT STT errors.
@@ -283,17 +288,19 @@ class VoiceCommandPipeline(
         val entry = DebugLog.new()
         currentEntry = entry
         try {
-            // Spec v1.3.8 A3 — hard 45s ceiling on the entire interaction. Longer than
-            // the sum of SCO connect (~300ms) + STT window (~10s) + webhook (~15s) +
-            // action (~5s) + slot-fill loop, so a legitimate interaction never trips
-            // this. A null return means something is wedged; finishReason gets marked
-            // and the finally block below tears everything down cleanly.
-            val completed = withTimeoutOrNull(INTERACTION_WATCHDOG_MS) {
+            // Spec v1.3.8 A3 — 45s ceiling on the interaction. Longer than the sum of
+            // SCO connect (~300ms) + STT window (~10s) + webhook (~15s) + action (~5s)
+            // + slot-fill loop, so a legitimate interaction never trips this. v1.4.16 —
+            // a spoken reply and the follow-up window move the deadline out (long
+            // answers, review I1). A false return means something is wedged;
+            // finishReason gets marked and the finally block below tears everything down.
+            val deadline = InteractionDeadline(SystemClock.elapsedRealtime())
+            interactionDeadline = deadline
+            val completed = withInteractionDeadline(deadline, { SystemClock.elapsedRealtime() }) {
                 runPipelineBody(entry)
-                true
             }
-            if (completed == null) {
-                Log.w(TAG, "interaction watchdog fired at ${INTERACTION_WATCHDOG_MS}ms — force-resetting")
+            if (!completed) {
+                Log.w(TAG, "interaction watchdog fired — force-resetting")
                 entry.finishReason = FinishReason.WATCHDOG_RESET
                 entry.error = ((entry.error ?: "") + " watchdog_reset").trim()
                 runCatching { Earcon.cancel() }
@@ -304,7 +311,7 @@ class VoiceCommandPipeline(
             // not an error. Every field log from v1.3.9 onward showed the noise
             // "runPipeline_threw:JobCancellationException" on every successful
             // interaction because cleanup() → scope.cancel() triggers it at the
-            // withTimeoutOrNull boundary. Rethrow directly so the finally still
+            // watchdog boundary. Rethrow directly so the finally still
             // runs but the debug entry stays clean.
             if (t is CancellationException) throw t
             // Spec §1.1 — unexpected non-cancellation throw must NOT leave SCO holding
@@ -574,7 +581,7 @@ class VoiceCommandPipeline(
                 val last = memory.lastSpoken
                 if (last.isNullOrBlank()) speakAndRemember("ยังไม่มีข้อความให้พูดซ้ำ")
                 // Speak-without-remember: repeating shouldn't overwrite the memory itself.
-                else tts.speakAwait(last)
+                else speakWithinDeadline(last)
             }
             LocalIntercept.Intercept.ResumeLastRadio -> {
                 val url = memory.lastStationUrl
@@ -598,6 +605,7 @@ class VoiceCommandPipeline(
             LocalIntercept.Intercept.WhatIsPlaying -> handleWhatIsPlaying()
             is LocalIntercept.Intercept.Seek -> handleSeek(intercept.deltaSeconds, entry)
             is LocalIntercept.Intercept.PlayContinue -> handlePlayContinue(intercept.appHint, entry)
+            is LocalIntercept.Intercept.CloseApps -> handleCloseApps(intercept.targets, entry)
             LocalIntercept.Intercept.None -> Unit  // handled in caller
         }
         finish()
@@ -629,6 +637,30 @@ class VoiceCommandPipeline(
                 speakAndRemember(ErrorSpeech.SPOTIFY_OPENED_NOT_PLAYING)
             else -> speakAndRemember(ErrorSpeech.MEDIA_PLAY_CONFIRMED)
         }
+    }
+
+    /**
+     * v1.4.14 — "ปิดแอป" / "ปิด YouTube" / "ปิด Spotify". First exactly what "หยุด" does
+     * (permanent focus so Spotify gets a LOSS it will not auto-resume from, our FM stopped,
+     * every player paused), then [MediaOrchestrator.closeApps] stops the named apps, dismisses
+     * their media notification and checks the session is gone. The line says what is true:
+     * "ปิดแล้ว" only for apps whose session really went away.
+     */
+    private suspend fun handleCloseApps(targets: Set<String>, entry: DebugEntry) {
+        stopAction = true
+        executeStopSequence(entry)
+        val pkgs = CloseApps.packagesFor(targets)
+        val report = MediaOrchestrator.closeApps(context, pkgs, entry)
+        speakAndRemember(
+            when (CloseApps.lineFor(report)) {
+                CloseApps.Line.Done -> ErrorSpeech.closeAppsDone(CloseApps.spokenNames(pkgs))
+                CloseApps.Line.NothingOpen -> ErrorSpeech.CLOSE_APPS_NOTHING_OPEN
+                CloseApps.Line.Partial ->
+                    ErrorSpeech.closeAppsPartial(CloseApps.spokenNames(CloseApps.stillThere(report)))
+                CloseApps.Line.NoPermission -> ErrorSpeech.CLOSE_APPS_NO_PERMISSION
+            }
+        )
+        recordHistory(HistoryAction.Stop)
     }
 
     /**
@@ -775,7 +807,11 @@ class VoiceCommandPipeline(
         val progress2Spoken = AtomicBoolean(false)
 
         val client = WebhookClient(settings.webhookUrl, settings.authToken, settings.timeoutSeconds, settings.llmProvider)
-        val result = client.call(text) { elapsed ->
+        // v1.4.16 — the last few exchanges go along so Claude can follow up ("แล้วเพลงไหนของเขาดังสุด").
+        // elapsedRealtime keeps counting while the phone sleeps between commands.
+        val history = ConversationMemory.shared.recent(SystemClock.elapsedRealtime())
+        entry.conversationTurns = history.size
+        val result = client.call(text, history) { elapsed ->
             when {
                 elapsed <= 5_000L && progress1Spoken.compareAndSet(false, true) -> {
                     speakAndRemember(ErrorSpeech.THINKING)
@@ -791,9 +827,41 @@ class VoiceCommandPipeline(
         when (result) {
             is WebhookClient.Result.Success -> {
                 OfflineNotifier.onWebhookSuccess()
+                var response = result.response
+                // v1.4.12 — rider's rule: music opens from YouTube unless the rider SAID
+                // Spotify. The workflow picked Spotify for a sentence that never named it,
+                // so ask again with the source spelled out. See [MusicSourceRule].
+                if (MusicSourceRule.mustUseYoutube(response.action, text)) {
+                    appendMediaOp(entry, MusicSourceRule.OP_OVERRULED)
+                    val second = client.call(MusicSourceRule.youtubeRetryText(text), history) { }
+                    entry.webhookResponse = second.rawJson
+                    entry.webhookTimeMs += second.elapsedMs
+                    val youtube = (second as? WebhookClient.Result.Success)?.response
+                        ?.takeIf { it.action.equals("youtube_play", ignoreCase = true) }
+                    if (youtube == null) {
+                        // Never Spotify by guess, and never silent (Rule #3).
+                        appendMediaOp(entry, MusicSourceRule.OP_RETRY_FAILED)
+                        speakAndRemember(ErrorSpeech.YOUTUBE_DEFAULT_FAILED)
+                        finish()
+                        return
+                    }
+                    response = youtube
+                }
                 val t2 = System.currentTimeMillis()
-                executeWebhookAction(result.response, entry)
+                executeWebhookAction(response, entry)
                 entry.actionTimeMs = System.currentTimeMillis() - t2
+                // v1.4.16 — remember the rider's own words (never the retry text). A media
+                // turn's `ok` is read when the next command sends the history, so a
+                // LAUNCH_BLOCKED the nudge stamps seconds from now still reaches Claude as
+                // "failed"; any other turn freezes it now (see ConversationMemory.outcomeOf).
+                ConversationMemory.shared.record(
+                    SystemClock.elapsedRealtime(),
+                    user = text,
+                    action = response.action,
+                    query = response.query,
+                    speak = response.speak,
+                    isOk = ConversationMemory.outcomeOf(response.action, okNow = !entry.launchBlocked) { !entry.launchBlocked },
+                )
                 // v1.4.4 — a synchronous launch failure (Result.LaunchFailed) already stamped
                 // LAUNCH_BLOCKED; "ok" here would erase the one honest word in the entry.
                 if (!entry.launchBlocked) entry.finishReason = FinishReason.OK
@@ -825,6 +893,9 @@ class VoiceCommandPipeline(
      * would let the assistant chatter until the rider silences it manually).
      */
     private suspend fun runFollowUpWindow(entry: DebugEntry) {
+        // v1.4.16 — the rider is talking again: the follow-up gets a fresh watchdog
+        // budget, so a follow-up after a long answer is not cut (review I1).
+        interactionDeadline?.freshBudget(SystemClock.elapsedRealtime())
         // Spec v1.3.9 §1.2 — the follow-up window is exactly the "waiting for your
         // reply" state, so it gets the dual-beep answerListen, not the ready tone
         // that would signal "new interaction start".
@@ -913,6 +984,12 @@ class VoiceCommandPipeline(
                 executeRuleBased(text, entry)
             }
         }
+    }
+
+    /** Rule #3 — a pipeline-level decision recorded in the same op log the orchestrator writes. */
+    private fun appendMediaOp(entry: DebugEntry, op: String) {
+        val existing = entry.mediaOperations.orEmpty()
+        entry.mediaOperations = if (existing.isEmpty()) op else "$existing;$op"
     }
 
     private suspend fun executeWebhookAction(resp: WebhookResponse, entry: DebugEntry) {
@@ -1694,6 +1771,12 @@ class VoiceCommandPipeline(
     /** Speak and remember for the "พูดอีกที" intercept. */
     private suspend fun speakAndRemember(text: String) {
         memory.lastSpoken = text
+        speakWithinDeadline(text)
+    }
+
+    /** v1.4.16 — a long answer (or its repeat) gets its playing time before the watchdog. */
+    private suspend fun speakWithinDeadline(text: String) {
+        interactionDeadline?.allowSpeech(SystemClock.elapsedRealtime(), text.length)
         tts.speakAwait(text)
     }
 

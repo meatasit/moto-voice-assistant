@@ -2,6 +2,7 @@ package com.moto.voice.network
 
 import com.google.gson.Gson
 import com.google.gson.JsonSyntaxException
+import com.moto.voice.data.ConversationTurn
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
@@ -29,6 +30,8 @@ import kotlin.coroutines.resume
  * so the pipeline can play "กำลังคิดค่ะ รอสักครู่นะคะ" / "อีกนิดนะคะ" while the LLM on
  * the home NAS is under load. Fire-and-forget: the pipeline decides whether to speak.
  * The progress job is cancelled the instant the HTTP call resolves.
+ *
+ * v1.4.16 — [call] also takes the recent conversation, sent as `history` (see [requestBodyJson]).
  */
 class WebhookClient(
     private val url: String,
@@ -74,9 +77,11 @@ class WebhookClient(
      * @param onProgress called on the same coroutine dispatcher at ~3s and ~10s marks
      *   if the request is still outstanding at that time. The elapsed value is the
      *   scheduled milestone, not the actual elapsed time.
+     * @param history earlier exchanges, oldest first; empty = the body has no `history` field.
      */
     suspend fun call(
         text: String,
+        history: List<ConversationTurn> = emptyList(),
         onProgress: suspend (elapsedMs: Long) -> Unit = {},
     ): Result = coroutineScope {
         val t0 = System.currentTimeMillis()
@@ -91,14 +96,14 @@ class WebhookClient(
             }
         }
         try {
-            doNetworkCall(text, t0)
+            doNetworkCall(text, history, t0)
         } finally {
             progressJob.cancel()
         }
     }
 
-    private suspend fun doNetworkCall(text: String, t0: Long): Result = withContext(Dispatchers.IO) {
-        val request = buildRequest(text)
+    private suspend fun doNetworkCall(text: String, history: List<ConversationTurn>, t0: Long): Result = withContext(Dispatchers.IO) {
+        val request = buildRequest(text, history)
         try {
             suspendCancellableCoroutine<Result> { cont ->
                 val httpCall = http.newCall(request)
@@ -141,8 +146,8 @@ class WebhookClient(
         else Result.Success(parsed, raw, elapsed)
     }
 
-    private fun buildRequest(text: String): Request {
-        val body = gson.toJson(mapOf("text" to text, "llm" to llmProvider))
+    private fun buildRequest(text: String, history: List<ConversationTurn>): Request {
+        val body = requestBodyJson(text, llmProvider, history)
             .toRequestBody("application/json".toMediaType())
         return Request.Builder()
             .url(url)
@@ -155,4 +160,17 @@ class WebhookClient(
         const val PROGRESS_1_MS = 3_000L
         const val PROGRESS_2_MS = 10_000L
     }
+}
+
+private val bodyGson = Gson()
+
+/**
+ * The webhook body: `{text, llm}` as before, plus `history` (oldest first) only when there is
+ * one, so an older workflow and the warm-up ping see exactly the old shape. A null `query` is
+ * left out; n8n reads a missing field as null. Contract: `.claude/design-2026-12-22-javis-conversation.md`.
+ */
+internal fun requestBodyJson(text: String, llm: String, history: List<ConversationTurn>): String {
+    val body = linkedMapOf<String, Any>("text" to text, "llm" to llm)
+    if (history.isNotEmpty()) body["history"] = history
+    return bodyGson.toJson(body)
 }

@@ -190,4 +190,31 @@ class SeekParserTest {
         // into a seek — real mentions of "blood" must stay untouched.
         assertNull(SeekParser.parse("เลือดกำเดาไหล"))
     }
+
+    // ─── v1.4.15 — field log 1797909160842: verbs inside other words ─────────────
+
+    @Test fun kroInsideKrobIsNotASeek() =
+        // Entry 1797903079984: logged seek:10s. The rider asked for a show; "นอกกรอบ" ≠ "กรอ".
+        assertNull(SeekParser.parse("เปิด youtube กรรมกรข่าวคุยนอกกรอบ"))
+
+    @Test fun kroInsideKrokAndKrongIsNotASeek() {
+        assertNull(SeekParser.parse("กรอกชื่อให้หน่อย"))
+        assertNull(SeekParser.parse("กรองเสียงลมให้ที"))
+    }
+
+    @Test fun kroStillSeeksWithoutTheTail() {
+        assertEquals(30, SeekParser.parse("กรอไป 30 วิ")?.deltaSeconds)
+        assertEquals(SeekParser.DEFAULT_SECONDS, SeekParser.parse("กรอ")?.deltaSeconds)
+    }
+
+    @Test fun thoiAcrossRotYuIsNotASeek() =
+        // Entry 1797903486845: logged seek:-10s. "ขี่รถอยู่" spells ร-ถ-อ-ย-ู-่.
+        assertNull(SeekParser.parse("ขี่รถอยู่จะไปปลดล็อคจอได้ยังไงนิดหน่อยดิ"))
+
+    @Test fun thoiAfterRotIsStillTheVerbWhenSpelledOut() =
+        // "รถถอยหลัง": the first ถ ends รถ, the second one starts ถอย.
+        assertEquals(-SeekParser.DEFAULT_SECONDS, SeekParser.parse("รถถอยหลัง")?.deltaSeconds)
+
+    @Test fun thoiOnItsOwnStillSeeksBack() =
+        assertEquals(-20, SeekParser.parse("ถอยหลัง 20 วิ")?.deltaSeconds)
 }

@@ -276,6 +276,15 @@ object ErrorSpeech {
         "เปิดสปอติฟายให้แล้ว แต่ยังไม่เล่นครับ",
     )
 
+    /**
+     * v1.4.12 — the workflow chose Spotify for a sentence that never named it, and asking
+     * again for YouTube did not produce a video. See [MusicSourceRule].
+     */
+    val YOUTUBE_DEFAULT_FAILED: String get() = pick(
+        "ยังหาเพลงจากยูทูบไม่ได้ค่ะ ลองสั่งใหม่อีกครั้งนะคะ",
+        "ยังหาเพลงจากยูทูบไม่ได้ครับ ลองสั่งใหม่อีกครั้งนะครับ",
+    )
+
     /** v1.4.5 — `action=spotify_play` could not even get Spotify open (not installed?). */
     val SPOTIFY_LAUNCH_FAILED: String get() = pick(
         "เปิดสปอติฟายไม่สำเร็จค่ะ ลองสั่งใหม่อีกครั้งนะคะ",
@@ -311,6 +320,38 @@ object ErrorSpeech {
         "คลิปที่หยุดไว้เปลี่ยนตอนจอล็อคไม่ได้ครับ กดเล่นต่อได้เลย หรือปลดล็อคจอแล้วสั่งใหม่นะครับ",
     )
 
+    // ─── v1.4.14 — "ปิดแอป" (see com.moto.voice.media.CloseApps) ─────────────────
+    /**
+     * The named apps stopped AND their session is gone, so the next open starts cold.
+     * [names] is the Thai list from CloseApps.spokenNames, e.g. "ยูทูบกับสปอติฟาย".
+     */
+    fun closeAppsDone(names: String): String = pick(
+        "ปิด${names}แล้วค่ะ สั่งเปิดใหม่ได้เลยนะคะ",
+        "ปิด${names}แล้วครับ สั่งเปิดใหม่ได้เลยนะครับ",
+    )
+
+    /**
+     * Stopped, but [names] still holds a media session after stop + dismiss, so it is NOT
+     * closed and the next open will still be a warm switch. Say exactly that — the webhook
+     * path this replaces said "ปิดแล้ว" over a mere pause (field log 1797900533372).
+     */
+    fun closeAppsPartial(names: String): String = pick(
+        "หยุด${names}แล้ว แต่ปิดแอปให้ไม่ได้ค่ะ",
+        "หยุด${names}แล้ว แต่ปิดแอปให้ไม่ได้ครับ",
+    )
+
+    /** Neither app had a session to begin with — nothing to close, a fresh open is ready. */
+    val CLOSE_APPS_NOTHING_OPEN: String get() = pick(
+        "ไม่มีแอปเพลงเปิดค้างอยู่ค่ะ สั่งเปิดใหม่ได้เลยนะคะ",
+        "ไม่มีแอปเพลงเปิดค้างอยู่ครับ สั่งเปิดใหม่ได้เลยนะครับ",
+    )
+
+    /** No notification access: we paused through the stop sequence but can see no session. */
+    val CLOSE_APPS_NO_PERMISSION: String get() = pick(
+        "หยุดเพลงแล้วค่ะ แต่ปิดแอปไม่ได้ ต้องเปิดสิทธิ์เข้าถึงการแจ้งเตือนก่อนนะคะ",
+        "หยุดเพลงแล้วครับ แต่ปิดแอปไม่ได้ ต้องเปิดสิทธิ์เข้าถึงการแจ้งเตือนก่อนนะครับ",
+    )
+
     fun allSystemLines(): List<String> = listOf(
         THINKING, ONE_MORE_MOMENT,
         OFFLINE_LIMITED, TIMEOUT_WITH_FALLBACK, TIMEOUT_NO_FALLBACK,
@@ -332,8 +373,10 @@ object ErrorSpeech {
         SEEK_ATTEMPTED, MEDIA_PLAY_CONFIRMED, MEDIA_OPENED_NOT_PLAYING,
         LAUNCH_BLOCKED_LOCKED, LAUNCH_FAILED_NO_SESSION, SWITCH_NOT_LANDED,
         MEDIA_STOPPED_AFTER_OPEN, SEEK_AMOUNT_UNKNOWN,
-        SPOTIFY_OPENED_NOT_PLAYING, SPOTIFY_LAUNCH_FAILED,
+        SPOTIFY_OPENED_NOT_PLAYING, SPOTIFY_LAUNCH_FAILED, YOUTUBE_DEFAULT_FAILED,
         MEDIA_WAITING_FOR_UNLOCK, SWITCH_NEEDS_UNLOCK,
+        closeAppsDone("ยูทูบกับสปอติฟาย"), closeAppsPartial("ยูทูบ"),
+        CLOSE_APPS_NOTHING_OPEN, CLOSE_APPS_NO_PERMISSION,
     )
 
     private fun pick(feminine: String, masculine: String): String =

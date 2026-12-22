@@ -31,6 +31,15 @@ package com.moto.voice.nlu
  *      alias below) — treated the same way: forward, since bare "เลื่อน" with no
  *      direction word already defaults to forward.
  *
+ * v1.4.15 — field log 1797909160842: two sentences that were not seek commands fired one,
+ * because Thai has no spaces between words and both verbs were matched as bare substrings:
+ *   6. "เปิด YouTube กรรมกรข่าวคุยนอกกรอบ" (entry 1797903079984) → +10 s. "กรอบ" (frame) starts
+ *      with "กรอ". The rider asked for a show and got a seek. "กรอ" no longer matches when the
+ *      next letter makes it กรอบ / กรอก / กรอง.
+ *   7. "ขี่รถอยู่จะไปปลดล็อคจอได้ยังไง…" (entry 1797903486845) → −10 s. "รถอยู่" (riding) spells
+ *      ร-ถ-อ-ย-ู-่, so "ถอย" sat across the word break. "ถอย" no longer matches when its ถ is the
+ *      last letter of "รถ"; "รถถอยหลัง" still does (its second ถ starts the verb).
+ *
  * Runs as a [LocalIntercept] pattern so the seek command works offline (no
  * webhook round-trip required for something the pipeline already knows how to
  * dispatch via [android.media.session.MediaController.getTransportControls]
@@ -119,6 +128,14 @@ object SeekParser {
     private const val FILLER = "(?:(?:อีก|สัก|ประมาณ)\\s*)*"
 
     /**
+     * v1.4.15 — the two seek verbs that are also the start or the end of other words
+     * (kdoc bugs #6 and #7 above). Lookarounds only: they consume nothing, so the capture
+     * group indices of every pattern that uses them stay as they were.
+     */
+    private const val KRO = "กรอ(?![บกง])"
+    private const val THOI = "(?<!ร)ถอย"
+
+    /**
      * v1.3.28 — negated backward phrase, stripped before matching. Covers "ไม่ถอย",
      * "ไม่ใช่ถอย", "ไม่ใช่ถอยหลัง", "ไม่ย้อนกลับ" (the "ไม่ … ถอย/ย้อน" the rider uses to
      * CORRECT a wrong reverse). Kept tight (adjacent) so it doesn't swallow real backward
@@ -131,8 +148,9 @@ object SeekParser {
     // Loose forward verb — any of these on its own maps to forward, no additional
     // context required (a rider saying "เลื่อน" alone still means forward the default N).
     // v1.3.33 — "เดินหน้า" added (field log 1786010970975, kdoc bug #4 above).
+    // v1.4.15 — "กรอ" not when it is the start of กรอบ / กรอก / กรอง (kdoc bug #6 above).
     private val FORWARD_REGEX = Regex(
-        "(?:เลื่อน|ข้าม|skip|กรอ|เดินหน้า)\\s*(?:ไป)?\\s*(?:ข้างหน้า|หน้า)?\\s*$FILLER(\\d+)?\\s*(วินาที|วิ|นาที)?"
+        "(?:เลื่อน|ข้าม|skip|$KRO|เดินหน้า)\\s*(?:ไป)?\\s*(?:ข้างหน้า|หน้า)?\\s*$FILLER(\\d+)?\\s*(วินาที|วิ|นาที)?"
     )
 
     /**
@@ -173,6 +191,6 @@ object SeekParser {
     )
 
     private val BACKWARD_REGEX = Regex(
-        "(?:ถอย|ย้อน)\\s*(?:กลับ|หลัง)?\\s*$FILLER(\\d+)?\\s*(วินาที|วิ|นาที)?"
+        "(?:$THOI|ย้อน)\\s*(?:กลับ|หลัง)?\\s*$FILLER(\\d+)?\\s*(วินาที|วิ|นาที)?"
     )
 }
