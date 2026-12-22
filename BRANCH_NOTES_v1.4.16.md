@@ -54,7 +54,8 @@ Either side can ship first: an old workflow ignores `history`, an old app never 
 
 ## What changed in n8n (workflow 6iiSeoaoV35wNBA3)
 
-Not saved yet — waits for the owner to OK the prompt text. Local files and checks:
+**Published 22 Dec 2026 as version `5940c71c-fdbe-477f-ae5e-bdb415c0b246`** after the owner said
+"บันทึกและ publish". Local files and checks:
 `.claude/n8n-chat/new/` and `node .claude/n8n-chat/check_chat.js` (18 checks pass;
 `node .claude/n8n-music/test_extract.js .claude/n8n-chat/new/Extract_Intent.js` 21/21).
 
@@ -79,9 +80,18 @@ Not saved yet — waits for the owner to OK the prompt text. Local files and che
   6 minor (deferred, listed below).
 - APK `aapt`: versionCode 65, versionName 1.4.16 (suite re-run after the bump: same 825, 0 failures).
 - v1.4.15 was committed first on its own (bcbe0af) and tested alone: 82 suites, 797 tests, 0 failures.
-- The n8n node changes are NOT saved to the workflow yet. None of the old nodes Claude read uses
-  `history`, so the app should work with the old workflow too. Parse Request was not read (it
-  holds the auth token), so that stays unverified until a real command from the phone runs.
+- n8n, after the save: all three nodes byte-equal to `.claude/n8n-chat/new/`; the other 19
+  nodes, the connections and the settings unchanged.
+- n8n pinned run 303125 (Webhook, Parse Request `authorized: true`, Call Claude and YouTube
+  pinned; no token, no external calls): a 2-turn history gave Claude 5 messages in order, the
+  failed song turn carried `"result":"failed"`, `max_tokens` 1000, and "ไม่ใช่อันนั้น เอาของ Ed
+  Sheeran" came out `_isMusic: true`, `en`.
+- n8n pinned run 303126, the old app's request (no `history`): "เปิดเรื่องเล่าเช้านี้" still went
+  to the channel and the live clip. So the installed v1.4.14-rc1 (same request shape as v1.4.15)
+  keeps working on the new workflow.
+- Not verified: Claude's real answers with history, and how long a 5-sentence answer takes.
+  Call Claude times out at 20 s and the app waits 15 s by default; read `webhookTimeMs` on long
+  answers in the next log. Parse Request was never read (it holds the auth token).
 - **Claude could NOT run the Acceptance Suite** (no device access) — awaiting rider validation.
 
 ## Road checklist for the next log
