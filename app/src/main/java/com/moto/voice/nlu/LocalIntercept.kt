@@ -60,6 +60,16 @@ object LocalIntercept {
          * MediaSessionMemory.lastOpenedApp.
          */
         data class PlayContinue(val appHint: String?) : Intercept()
+
+        /**
+         * v1.4.14 — "ปิด YouTube" / "ปิด Spotify" / "ปิด YouTube กับ Spotify" / "ปิดแอป".
+         * Stop the named apps AND dismiss their media notification so the next open starts
+         * cold; see [com.moto.voice.media.CloseApps] for the field-log reason. [targets] is a
+         * non-empty subset of [com.moto.voice.media.CloseApps.YOUTUBE] /
+         * [com.moto.voice.media.CloseApps.SPOTIFY]. Caught locally because the webhook mapped
+         * both field-log attempts to a plain `stop` (pause) and then said "ปิดแล้ว".
+         */
+        data class CloseApps(val targets: Set<String>) : Intercept()
     }
 
     fun match(text: String): Intercept {
@@ -69,6 +79,9 @@ object LocalIntercept {
         // Favorites regex tried first — it's a specific two-token pattern that
         // shouldn't collide with anything below.
         favoriteSlotOrNull(t)?.let { return Intercept.CallFavorite(it) }
+
+        // v1.4.14 — before Stop: "หยุดแล้วปิด youtube" means close, and closing also stops.
+        closeTargetsOrNull(t)?.let { return Intercept.CloseApps(it) }
 
         // Exact resume-radio wins over Stop's substring "ปิดวิทยุ" collision with "เปิดวิทยุ".
         if (RESUME_RADIO_PATTERNS.any { it == t }) return Intercept.ResumeLastRadio
@@ -114,6 +127,33 @@ object LocalIntercept {
         val m = FAVORITE_CALL_REGEX.find(normalizedText) ?: return null
         val number = m.groupValues.getOrNull(2)?.trim() ?: return null
         return NUMBER_TO_SLOT[number]?.let { it - 1 }
+    }
+
+    /**
+     * v1.4.14 — the apps a close command names, or null when [normalizedText] is not one.
+     *
+     *  * An app named right after the verb closes the apps named anywhere in the sentence:
+     *    "ปิด app youtube" (field log 1797900533372, entry 1796990070128) → youtube,
+     *    "ปิด youtube กับ spotify" → both.
+     *  * "ปิดแอป" with nothing after it but a filler ("เพลง", "ทั้งหมด", "ให้หน่อย") → both.
+     *  * Anything that also asks to open, play or switch goes to the webhook as before
+     *    ("ปิดยูทูบแล้วเปิดเพลงใหม่", "ปิดสปอติฟายแล้วเปลี่ยนเป็นยูทูบ"), and "ปิดเพลง" / "ปิดวิทยุ" stay [Intercept.Stop]: they name no app.
+     *
+     * The verb must not be the tail of "เปิด" — Thai has no space there, so a plain "ปิด"
+     * search would fire on every "เปิด youtube".
+     */
+    internal fun closeTargetsOrNull(normalizedText: String): Set<String>? {
+        val t = normalizedText
+        if (OPEN_OR_PLAY_REGEX.containsMatchIn(t)) return null
+        val named = buildSet {
+            if (YOUTUBE_HINT_REGEX.containsMatchIn(t)) add(com.moto.voice.media.CloseApps.YOUTUBE)
+            if (SPOTIFY_HINT_REGEX.containsMatchIn(t)) add(com.moto.voice.media.CloseApps.SPOTIFY)
+        }
+        if (named.isNotEmpty() && CLOSE_NAMED_APP_REGEX.containsMatchIn(t)) return named
+        if (named.isEmpty() && CLOSE_ALL_APPS_REGEX.matches(t)) {
+            return setOf(com.moto.voice.media.CloseApps.YOUTUBE, com.moto.voice.media.CloseApps.SPOTIFY)
+        }
+        return null
     }
 
     /**
@@ -209,6 +249,24 @@ object LocalIntercept {
     )
     private val YOUTUBE_HINT_REGEX = Regex("(youtube|ยูทูป|ยูทูบ)")
     private val SPOTIFY_HINT_REGEX = Regex("(spotify|สปอติฟาย)")
+
+    /**
+     * v1.4.14 — a close sentence that also opens, plays or switches to something is not a
+     * close: "ปิดสปอติฟายแล้วเปลี่ยนเป็นยูทูบ" names both apps but wants YouTube playing.
+     */
+    private val OPEN_OR_PLAY_REGEX = Regex("เปิด|เล่น|เปลี่ยน")
+    private const val CLOSE_VERB = "(?<!เ)(?:ปิด|ออกจาก)"
+    private const val APP_WORD = "(?:แอป|แอพ|แอ็ป|แอ็พ|app)"
+    /** v1.4.14 — "ปิด [แอป] [ทั้ง] youtube…": an app name straight after the verb. */
+    private val CLOSE_NAMED_APP_REGEX = Regex(
+        "$CLOSE_VERB\\s*$APP_WORD?\\s*(?:ทั้ง\\s*)?(?:youtube|ยูทูป|ยูทูบ|spotify|สปอติฟาย)"
+    )
+    /** v1.4.14 — the whole sentence is "ปิดแอป" plus at most a filler and a polite tail. */
+    private val CLOSE_ALL_APPS_REGEX = Regex(
+        "(?:ช่วย\\s*)?$CLOSE_VERB\\s*$APP_WORD\\s*" +
+            "(?:เพลง|ทั้งหมด|ทั้งสอง(?:อัน|ตัว|แอป)?|หมด(?:เลย)?|ทุก(?:อัน|ตัว|แอป))?\\s*" +
+            "(?:ให้)?\\s*(?:หน่อย|ที|ด้วย|เลย)?\\s*(?:ค่ะ|ครับ|คะ|นะคะ|นะครับ|นะ)?"
+    )
 
     /** Short help text spoken by TTS on Help intercept. */
     const val HELP_TEXT =

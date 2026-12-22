@@ -11,6 +11,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import com.moto.voice.actions.MediaStopper
+import com.moto.voice.bt.MotoMediaNotificationListener
 import com.moto.voice.data.NetworkState
 import com.moto.voice.debug.DebugEntry
 import com.moto.voice.debug.FinishReason
@@ -141,6 +142,16 @@ object MediaOrchestrator {
      * and early enough to leave the woken clip a warm window's worth of time to be verified.
      */
     private const val WAKE_SETTLING_RESTART_MS = 6_000L
+    /**
+     * v1.4.14 — "ปิดแอป" timing. The media notification of a PLAYING app belongs to a
+     * foreground service and cannot be dismissed; after pause/stop the app normally drops it
+     * to a dismissable one within a few hundred ms. So: dismiss twice, [CLOSE_DISMISS_SPACING_MS]
+     * apart, then give the app [CLOSE_VERIFY_MS] to release its session before we look.
+     * About 2.5 s in all, inside the interaction, before the line is spoken.
+     */
+    private const val CLOSE_DISMISS_ATTEMPTS = 2
+    private const val CLOSE_DISMISS_SPACING_MS = 600L
+    private const val CLOSE_VERIFY_MS = 1_200L
     private const val NUDGE_SETTLE_MS = 2_000L
     private const val NUDGE_MAX_ATTEMPTS = 3
     private const val NUDGE_RETRY_SPACING_MS = 1_500L
@@ -236,8 +247,26 @@ object MediaOrchestrator {
      * no clock, so field log 1795045364488 could not say whether the restart that landed
      * (entry 1794999406302) took 3 s or 14 s — the one number the wake timing depends on.
      */
-    private fun stampResolved(entry: DebugEntry) {
+    private fun stampResolved(appCtx: Context, entry: DebugEntry) {
         if (nudgeFiredAt > 0L) entry.mediaResolvedMs = SystemClock.uptimeMillis() - nudgeFiredAt
+        stampTvHint(appCtx, entry)
+    }
+
+    /**
+     * v1.4.14 — see [DebugEntry.mediaTvHint]. Read only: the YouTube session's playback type
+     * (a cast/TV session reports PLAYBACK_TYPE_REMOTE) and what YouTube has in the shade.
+     */
+    private fun stampTvHint(appCtx: Context, entry: DebugEntry) {
+        entry.mediaTvHint = runCatching {
+            val ctrl = MediaSessions.controllerFor(appCtx, MediaSessions.YOUTUBE_PKG)
+            val session = when (ctrl?.playbackInfo?.playbackType) {
+                null -> "none"
+                android.media.session.MediaController.PlaybackInfo.PLAYBACK_TYPE_REMOTE -> "remote"
+                else -> "local"
+            }
+            val notifs = MotoMediaNotificationListener.describeForDebug(MediaSessions.YOUTUBE_PKG)
+            "session=$session;notifs=$notifs"
+        }.getOrNull()
     }
 
     /**
@@ -547,6 +576,70 @@ object MediaOrchestrator {
         }
         logOp(entry, "pauseAll→noop", null)
         Result.NoTarget
+    }
+
+    /**
+     * v1.4.14 — "ปิดแอป": stop each target, dismiss its media notification, then check that
+     * its session is really gone. See [CloseApps] for why, and for what this can and cannot do
+     * (no force-stop exists for another app on Android 14+).
+     *
+     * Rule #1: only targeted controllers and the target's own notifications; no media key,
+     * and nothing at all without notification access (the caller's stop sequence has already
+     * done the permission-less pause). Rule #3: every step and the final state per package go
+     * to the op log, e.g. `closeApp:stop(paused)[pkg];closeApp→dismiss#1(found=1)[pkg];
+     * closeApp→sessionGone(notifLeft=0)[pkg]`.
+     */
+    suspend fun closeApps(
+        context: Context, targetPkgs: List<String>, entry: DebugEntry,
+    ): CloseApps.Report = mutex.withLock {
+        cancelPendingNudge()
+        val appCtx = context.applicationContext
+        if (!MediaSessions.hasPermission(appCtx)) {
+            logOp(entry, "closeApps→noPermission", targetPkgs.joinToString(","))
+            return@withLock CloseApps.Report(emptyMap(), hasPermission = false)
+        }
+
+        val hadSession = mutableMapOf<String, Boolean>()
+        for (pkg in targetPkgs) {
+            val ctrl = MediaSessions.controllerFor(appCtx, pkg)
+            hadSession[pkg] = ctrl != null
+            if (ctrl == null) continue
+            entry.mediaCtrlUsed = true
+            logOp(entry, "closeApp:stop(${MediaSessions.stateName(ctrl.playbackState?.state)})", pkg)
+            // pause() first: it is what makes a playing app leave the foreground-service state
+            // its notification is pinned by. stop() is the "done with it" signal on top.
+            runCatching { ctrl.transportControls.pause() }
+                .onFailure { Log.w(TAG, "closeApps: pause() failed for $pkg", it) }
+            runCatching { ctrl.transportControls.stop() }
+                .onFailure { Log.w(TAG, "closeApps: stop() failed for $pkg", it) }
+        }
+
+        val running = targetPkgs.filter { hadSession[it] == true }
+        if (running.isNotEmpty()) {
+            for (attempt in 1..CLOSE_DISMISS_ATTEMPTS) {
+                delay(CLOSE_DISMISS_SPACING_MS)
+                for (pkg in running) {
+                    val found = MotoMediaNotificationListener.dismissMediaNotifications(appCtx, pkg)
+                    logOp(entry, "closeApp→dismiss#$attempt(${found?.let { "found=$it" } ?: "listenerUnbound"})", pkg)
+                }
+            }
+            delay(CLOSE_VERIFY_MS)
+        }
+
+        val outcomes = LinkedHashMap<String, CloseApps.Outcome>()
+        for (pkg in targetPkgs) {
+            val after = MediaSessions.controllerFor(appCtx, pkg)
+            val outcome = CloseApps.outcome(hadSession[pkg] == true, after != null)
+            outcomes[pkg] = outcome
+            val left = MotoMediaNotificationListener.mediaNotificationCount(pkg)?.toString() ?: "?"
+            val stateAfter = after?.let { MediaSessions.stateName(it.playbackState?.state) }
+            logOp(entry, "${CloseApps.opName(outcome, stateAfter)}(notifLeft=$left)", pkg)
+        }
+        entry.mediaTargetPkg = targetPkgs.joinToString(",")
+        entry.playbackState = outcomes.entries.joinToString(",") {
+            "${it.key.substringAfterLast('.')}=${it.value.name}"
+        }
+        CloseApps.Report(outcomes, hasPermission = true)
     }
 
     /**
@@ -1159,7 +1252,7 @@ object MediaOrchestrator {
                 when (decision) {
                     PlayingDecision.Confirm -> {
                         stampTrampoline(entry)
-                        stampResolved(entry)
+                        stampResolved(appCtx, entry)
                         logOp(entry, "nudge→confirmed", targetPkg)
                         Log.d(TAG, "nudge: $targetPkg playing, verdict=$verdict title=\"$currentTitle\" — confirmed")
                         if (speakPlayConfirmed && audioIsSettled(appCtx)) {
@@ -1201,7 +1294,7 @@ object MediaOrchestrator {
                     handler.postDelayed(poll, POLL_INTERVAL_MS)
                 }
                 NudgeDecider.Action.GiveUp -> {
-                    stampResolved(entry)
+                    stampResolved(appCtx, entry)
                     logOp(entry, "nudge→giveUp", targetPkg)
                     Log.w(TAG, "nudge: still not playing after ${POLL_WINDOW_MS}ms and $playAttempts play attempts on $targetPkg")
                     speakOutOfPipeline(appCtx, ErrorSpeech.MEDIA_OPENED_NOT_PLAYING)
@@ -1243,7 +1336,7 @@ object MediaOrchestrator {
         appCtx: Context, targetPkg: String, entry: DebugEntry, reason: String,
     ) {
         stampTrampoline(entry)
-        stampResolved(entry)
+        stampResolved(appCtx, entry)
         val available = MediaSessions.activePackagesForDebug(appCtx)
         entry.mediaCtrlPkgMiss = if (available.isEmpty()) "none" else available.joinToString(",")
         entry.launchBlocked = true

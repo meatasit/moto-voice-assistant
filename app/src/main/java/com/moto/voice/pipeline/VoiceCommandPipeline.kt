@@ -37,6 +37,7 @@ import com.moto.voice.debug.sttErrorStamp
 import com.moto.voice.debug.ScoState
 import com.moto.voice.nlu.ErrorSpeech
 import com.moto.voice.nlu.MusicSourceRule
+import com.moto.voice.media.CloseApps
 import com.moto.voice.media.FmPlaybackState
 import com.moto.voice.media.FmPlayerService
 import com.moto.voice.media.MediaOrchestrator
@@ -599,6 +600,7 @@ class VoiceCommandPipeline(
             LocalIntercept.Intercept.WhatIsPlaying -> handleWhatIsPlaying()
             is LocalIntercept.Intercept.Seek -> handleSeek(intercept.deltaSeconds, entry)
             is LocalIntercept.Intercept.PlayContinue -> handlePlayContinue(intercept.appHint, entry)
+            is LocalIntercept.Intercept.CloseApps -> handleCloseApps(intercept.targets, entry)
             LocalIntercept.Intercept.None -> Unit  // handled in caller
         }
         finish()
@@ -630,6 +632,30 @@ class VoiceCommandPipeline(
                 speakAndRemember(ErrorSpeech.SPOTIFY_OPENED_NOT_PLAYING)
             else -> speakAndRemember(ErrorSpeech.MEDIA_PLAY_CONFIRMED)
         }
+    }
+
+    /**
+     * v1.4.14 — "ปิดแอป" / "ปิด YouTube" / "ปิด Spotify". First exactly what "หยุด" does
+     * (permanent focus so Spotify gets a LOSS it will not auto-resume from, our FM stopped,
+     * every player paused), then [MediaOrchestrator.closeApps] stops the named apps, dismisses
+     * their media notification and checks the session is gone. The line says what is true:
+     * "ปิดแล้ว" only for apps whose session really went away.
+     */
+    private suspend fun handleCloseApps(targets: Set<String>, entry: DebugEntry) {
+        stopAction = true
+        executeStopSequence(entry)
+        val pkgs = CloseApps.packagesFor(targets)
+        val report = MediaOrchestrator.closeApps(context, pkgs, entry)
+        speakAndRemember(
+            when (CloseApps.lineFor(report)) {
+                CloseApps.Line.Done -> ErrorSpeech.closeAppsDone(CloseApps.spokenNames(pkgs))
+                CloseApps.Line.NothingOpen -> ErrorSpeech.CLOSE_APPS_NOTHING_OPEN
+                CloseApps.Line.Partial ->
+                    ErrorSpeech.closeAppsPartial(CloseApps.spokenNames(CloseApps.stillThere(report)))
+                CloseApps.Line.NoPermission -> ErrorSpeech.CLOSE_APPS_NO_PERMISSION
+            }
+        )
+        recordHistory(HistoryAction.Stop)
     }
 
     /**

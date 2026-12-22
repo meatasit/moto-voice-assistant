@@ -205,6 +205,22 @@ data class DebugEntry(
     var mediaResolvedMs: Long? = null,
 
     /**
+     * v1.4.14 — what YouTube looked like when a launch resolved (confirmed, gave up or
+     * blocked): "session=<local|remote|none>;notifs=<…>" where notifs is every notification
+     * YouTube had in the shade as "[media ]<channel>:<title>", "0", or "unbound".
+     *
+     * The rider's theory for the evening failures: the home TV is on YouTube under the same
+     * account, and since YouTube's Sep 2026 update the phone app shows a TV companion panel
+     * even off the home Wi-Fi — so a cold open behind the lock screen may land in that panel
+     * instead of starting playback. Field log 1797900533372 cannot test it: both evening cold
+     * opens (1796989204584, 1796989277147) ended `noSession` with only Spotify listed, and the
+     * three morning cold opens on home Wi-Fi all landed. A `remote` session or a TV-looking
+     * notification on the failing entries, and none on the good ones, would prove it; nothing
+     * of the sort on either would retire it.
+     */
+    var mediaTvHint: String? = null,
+
+    /**
      * v1.4.7 — result of a probe connect to the target's MediaBrowserService on the
      * noSession path: connected(token) / connected(noToken) / refused / noService / …
      *
@@ -388,6 +404,7 @@ data class DebugEntry(
         if (mediaCtrlPkgMiss != null) append("  pkgMiss:${mediaCtrlPkgMiss}")
         if (mediaBlockedKeyguard != null) append("  kg:${mediaBlockedKeyguard}")
         if (mediaResolvedMs != null) append("  resolved:${mediaResolvedMs}ms")
+        if (mediaTvHint != null) append("  tv:${mediaTvHint}")
         if (mediaBrowserConnect != null) append("  browser:${mediaBrowserConnect}")
         if (mediaTargetPkg != null) append("  target:${mediaTargetPkg}")
         if (mediaOperations != null) append("  ops:${mediaOperations}")
